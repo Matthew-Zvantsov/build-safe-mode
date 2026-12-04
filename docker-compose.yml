@@ -1,0 +1,34 @@
+services:
+  # Official unmodified upstream AIStudio2API (upgrade freely to any version)
+  aistudio2api:
+    image: ghcr.io/mag1cfall/aistudio2api:latest
+    container_name: aistudio2api-upstream
+    restart: unless-stopped
+    init: true
+    expose:
+      - "2048"
+    volumes:
+      - ./aistudio-data:/data
+
+  # Standalone Build Safe Mode Sidecar Plugin (single entrypoint for Console + API)
+  build-safe-plugin:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: aistudio2api-build-safe-plugin
+    restart: unless-stopped
+    depends_on:
+      - aistudio2api
+    ports:
+      - "2048:2049"
+    environment:
+      PLUGIN_HOST: 0.0.0.0
+      PLUGIN_PORT: 2049
+      UPSTREAM_URL: http://aistudio2api:2048
+      PLUGIN_DATA_DIR: /plugin-data
+      UPSTREAM_RUNTIME_DIR: /upstream-data/runtime
+      UPSTREAM_ADMIN_USERNAME: ${UPSTREAM_ADMIN_USERNAME:-}
+      UPSTREAM_ADMIN_PASSWORD: ${UPSTREAM_ADMIN_PASSWORD:-}
+    volumes:
+      - ./plugin-data:/plugin-data
+      - ./aistudio-data:/upstream-data

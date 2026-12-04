@@ -1,0 +1,15 @@
+{
+  "name": "aistudio2api-build-safe-plugin",
+  "version": "1.0.0",
+  "description": "Version-independent sidecar proxy plugin adding Build Safe Mode, account isolation, anti-ban guardrails, text_protocol tool calling, and Web Console UI injection on top of any AIStudio2API release.",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "start": "node src/index.ts",
+    "dev": "node src/index.ts",
+    "test": "node --test test/*.test.ts"
+  }
+}
