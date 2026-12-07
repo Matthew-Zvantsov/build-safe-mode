@@ -160,6 +160,7 @@ export function mountBuildSafeApp(container) {
     testRunning: false,
     // Guardrails draft
     guardDraft: null,
+    guardDirty: false,
     // Events filter
     eventFilter: 'all',
   }
@@ -176,12 +177,15 @@ export function mountBuildSafeApp(container) {
     }, 3800)
   }
 
-  function syncDraftsFromSnapshot(snap) {
+  function syncDraftsFromSnapshot(snap, fromSse = false) {
     state.snapshot = snap
     if (!snap.config.enabled) {
       state.section = 'overview'
     }
-    state.guardDraft = { ...snap.config }
+    if (!fromSse || !state.guardDirty || !state.guardDraft) {
+      state.guardDraft = { ...snap.config }
+      if (!fromSse) state.guardDirty = false
+    }
     if (!state.snippetKeyId && snap.keys.length > 0) {
       state.snippetKeyId = snap.keys[0].id
       state.testKeyId = snap.keys[0].id
@@ -247,8 +251,13 @@ export function mountBuildSafeApp(container) {
         try {
           const parsed = JSON.parse(ev.data)
           if (parsed?.type === 'build' && parsed.data) {
-            syncDraftsFromSnapshot(parsed.data)
-            render()
+            syncDraftsFromSnapshot(parsed.data, true)
+            // Avoid clobbering active form inputs / focus on background SSE ticks
+            const editingForm =
+              state.showKeyForm || (state.section === 'guardrails' && state.guardDirty)
+            if (!editingForm) {
+              render()
+            }
           }
         } catch {
           // ignore malformed SSE frame
@@ -1415,6 +1424,7 @@ export function mountBuildSafeApp(container) {
         Object.assign(draft, PRESETS[preset])
       }
       state.guardDraft = { ...draft }
+      state.guardDirty = true
       render()
     }
 
@@ -1425,6 +1435,7 @@ export function mountBuildSafeApp(container) {
           method: 'PUT',
           body: JSON.stringify(draft),
         })
+        state.guardDirty = false
         syncDraftsFromSnapshot(next)
         showToast('Saved Build Safe Mode guardrails.', 'success')
       } catch (err) {
@@ -1444,6 +1455,7 @@ export function mountBuildSafeApp(container) {
           onInput: (e) => {
             draft.preset = 'custom'
             draft[key] = Number(e.target.value)
+            state.guardDirty = true
           },
         }),
         el('span', { class: 'bsm-hint', text: hint }),

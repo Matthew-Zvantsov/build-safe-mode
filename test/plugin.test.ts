@@ -24,6 +24,7 @@ import {
   deriveSessionNonce,
   rewriteRequestForTextProtocol,
   stripClientToolsFromPayload,
+  stripWebSearchFromPayload,
   TextProtocolSseTransformer,
   TextProtocolStreamParser,
   ToolAliasMap,
@@ -107,12 +108,13 @@ test('filterVisibleModelsForClient synthesizes -build and -build-agent strictly 
     id: 'bk_1',
     name: 'Build Agent Key',
     key: 'bld_demo_secret',
-    masked_key: 'bld_...cret',
     scope: 'build_only',
     enabled: true,
     allow_coding_agent: true,
     agent_tool_mode: 'text_protocol',
     mcp_bridge_url: '',
+    allow_web_search: true,
+    allowed_accounts: [],
     created_at: new Date().toISOString(),
     requests_today: 0,
   }
@@ -163,12 +165,13 @@ test('evaluateBuildGuard enforces standby, tool policy, and account isolation', 
     id: 'bk_2',
     name: 'Agent Key',
     key: 'bld_agent_secret',
-    masked_key: 'bld_...cret',
     scope: 'build_only',
     enabled: true,
     allow_coding_agent: true,
     agent_tool_mode: 'text_protocol',
     mcp_bridge_url: '',
+    allow_web_search: true,
+    allowed_accounts: [],
     created_at: new Date().toISOString(),
     requests_today: 0,
   }
@@ -201,11 +204,24 @@ test('evaluateBuildGuard enforces standby, tool policy, and account isolation', 
     route: parseModelAndRoute('/v1/chat/completions', 'gemini-2.5-pro-build'),
     auth: { ok: true, keyKind: 'build_only', keyRecord: buildKey },
     hasClientTools: true,
-    payloadBytes: 512,
+    contextBytes: 512,
     nowMs,
   })
   assert.equal(rejected.allowed, false)
   assert.equal(rejected.status, 400)
+
+  // Context size limit enforced (413)
+  const tooLarge = evaluateBuildGuard({
+    config: cfg,
+    accounts,
+    route: parseModelAndRoute('/v1/chat/completions', 'gemini-2.5-pro-build'),
+    auth: { ok: true, keyKind: 'build_only', keyRecord: buildKey },
+    hasClientTools: false,
+    contextBytes: (cfg.max_context_kb_safe_chat + 10) * 1024,
+    nowMs,
+  })
+  assert.equal(tooLarge.allowed, false)
+  assert.equal(tooLarge.status, 413)
 
   // Coding Agent allowed on dedicated build account
   const allowedAgent = evaluateBuildGuard({
@@ -214,7 +230,7 @@ test('evaluateBuildGuard enforces standby, tool policy, and account isolation', 
     route: parseModelAndRoute('/v1/chat/completions', 'gemini-2.5-pro-build-agent'),
     auth: { ok: true, keyKind: 'build_only', keyRecord: buildKey },
     hasClientTools: true,
-    payloadBytes: 512,
+    contextBytes: 512,
     nowMs,
   })
   assert.equal(allowedAgent.allowed, true)
@@ -527,6 +543,25 @@ test('End-to-end sidecar proxy over unmodified upstream AIStudio2API', async () 
       res.end(JSON.stringify({ accounts: upstreamAccounts }))
       return
     }
+    if (url.pathname === '/api/control/start' && req.method === 'POST') {
+      const origin = String(req.headers.origin ?? '')
+      const expectedOrigin = `http://${req.headers.host}`
+      if (origin && origin !== expectedOrigin) {
+        res.writeHead(403, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            error: {
+              code: 'control_plane_origin_forbidden',
+              message: 'Control plane requires a same-origin browser request',
+            },
+          }),
+        )
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: true }))
+      return
+    }
     if (url.pathname === '/api/config' && req.method === 'GET') {
       res.writeHead(200, { 'Content-Type': 'application/json' })
       res.end(JSON.stringify(upstreamConfig))
@@ -752,11 +787,252 @@ test('BuildGuardStore persists state atomically with restricted file permissions
     const filePath = path.join(tmpDir, 'build-safe-mode.json')
     assert.ok(fs.existsSync(filePath))
     const mode = fs.statSync(filePath).mode & 0o777
-    assert.equal(mode, 0o600)
+    if (process.platform !== 'win32') {
+      assert.equal(mode, 0o600)
+    }
 
     const reloaded = new BuildGuardStore(tmpDir)
     assert.equal(reloaded.getConfig().enabled, true)
   } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('Anthropic SSE text_protocol converts streamed XML tool calls to tool_use events and stop_reason', () => {
+  const rewritten = rewriteRequestForTextProtocol(
+    'anthropic',
+    {
+      model: 'gemini-2.5-pro-build-agent',
+      messages: [{ role: 'user', content: 'List files' }],
+      tools: [
+        {
+          name: 'list_files',
+          description: 'List files in dir',
+          input_schema: {
+            type: 'object',
+            properties: { dir: { type: 'string' } },
+            required: ['dir'],
+          },
+        },
+      ],
+    },
+    'bld_anth_key',
+  )
+  assert.ok(rewritten.context)
+  const aliased = rewritten.context.aliases.aliasFor('list_files')
+  const nonce = rewritten.context.nonce
+
+  const transformer = new TextProtocolSseTransformer(rewritten.context)
+  const stream =
+    `event: content_block_start\r\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}\r\n\r\n` +
+    `event: content_block_delta\r\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: `Checking.<call_${nonce} name="${aliased}">` } })}\r\n\r\n` +
+    `event: content_block_delta\r\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: `<arg name="dir">src</arg></call_${nonce}>` } })}\r\n\r\n` +
+    `event: content_block_stop\r\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\r\n\r\n` +
+    `event: message_delta\r\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' } })}\r\n\r\n`
+
+  const out = transformer.pushChunk(stream) + transformer.finish()
+  assert.ok(out.includes('"type":"tool_use"'))
+  assert.ok(out.includes('"name":"list_files"'))
+  assert.ok(out.includes('"partial_json":"{\\"dir\\":\\"src\\"}"'))
+  assert.ok(out.includes('"stop_reason":"tool_use"'))
+})
+
+test('stripWebSearchFromPayload removes Gemini googleSearch and OpenAI web_search tools', () => {
+  const geminiCleaned = stripWebSearchFromPayload('gemini', {
+    tools: [{ googleSearch: {} }, { functionDeclarations: [{ name: 'read_file' }] }],
+  })
+  assert.equal((geminiCleaned.tools as unknown[]).length, 1)
+
+  const openaiCleaned = stripWebSearchFromPayload('openai_chat', {
+    tools: [{ type: 'web_search_preview' }, { type: 'function', function: { name: 'read_file' } }],
+  })
+  assert.equal((openaiCleaned.tools as unknown[]).length, 1)
+})
+
+test('Regression: Playground auth in Standby, PUT /api/config re-sync, slot reservation & malformed circuit breaker', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bsm-reg-'))
+  const upstreamConfig: Record<string, unknown> = {
+    proxy_api_key: 'std_upstream_key',
+    api_key_accounts: '',
+    build_chat_models: false,
+  }
+  const upstreamAccounts = [
+    { id: 'acc_a', label: 'Account A', enabled: true, state: 'ready' },
+    { id: 'acc_b', label: 'Account B', enabled: true, state: 'ready' },
+  ]
+  let returnMalformed = false
+
+  const upstreamServer = http.createServer(async (req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+    const chunks: Buffer[] = []
+    for await (const c of req) chunks.push(typeof c === 'string' ? Buffer.from(c) : c)
+    const rawBody = Buffer.concat(chunks).toString('utf8')
+    const jsonBody = rawBody.trim() ? (JSON.parse(rawBody) as Record<string, unknown>) : null
+
+    if (url.pathname === '/api/auth/session') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ authenticated: true, enabled: false }))
+      return
+    }
+    if (url.pathname === '/api/accounts') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ accounts: upstreamAccounts }))
+      return
+    }
+    if (url.pathname === '/api/models') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ models: [{ id: 'gemini-2.5-pro', name: 'Gemini 2.5 Pro', methods: ['generateContent'] }] }))
+      return
+    }
+    if (url.pathname === '/api/control/start' && req.method === 'POST') {
+      const origin = String(req.headers.origin ?? '')
+      const expectedOrigin = `http://${req.headers.host}`
+      if (origin && origin !== expectedOrigin) {
+        res.writeHead(403, { 'Content-Type': 'application/json' })
+        res.end(
+          JSON.stringify({
+            error: {
+              code: 'control_plane_origin_forbidden',
+              message: 'Control plane requires a same-origin browser request',
+            },
+          }),
+        )
+        return
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ ok: true }))
+      return
+    }
+    if (url.pathname === '/api/config' && req.method === 'GET') {
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify(upstreamConfig))
+      return
+    }
+    if (url.pathname === '/api/config' && req.method === 'PUT') {
+      Object.assign(upstreamConfig, jsonBody ?? {})
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(JSON.stringify(upstreamConfig))
+      return
+    }
+    if (url.pathname === '/v1/chat/completions' && req.method === 'POST') {
+      const auth = String(req.headers.authorization ?? '')
+      const key = auth.startsWith('Bearer ') ? auth.slice(7) : ''
+      const allowedKeys = String(upstreamConfig.proxy_api_key ?? '')
+        .split(',')
+        .map((k) => k.trim())
+        .filter(Boolean)
+      if (!allowedKeys.includes(key)) {
+        res.writeHead(401, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: { message: 'Unauthorized key in upstream' } }))
+        return
+      }
+      const content = returnMalformed ? 'MALFORMED_FUNCTION_CALL' : 'ok'
+      res.writeHead(200, { 'Content-Type': 'application/json' })
+      res.end(
+        JSON.stringify({
+          id: 'chatcmpl_reg',
+          object: 'chat.completion',
+          model: String(jsonBody?.model ?? 'gemini-2.5-pro'),
+          choices: [{ index: 0, message: { role: 'assistant', content }, finish_reason: 'stop' }],
+        }),
+      )
+      return
+    }
+    res.writeHead(404)
+    res.end('Not found')
+  })
+
+  await new Promise<void>((resolve) => upstreamServer.listen(0, '127.0.0.1', () => resolve()))
+  const upstreamPort = (upstreamServer.address() as { port: number }).port
+
+  const sidecar = createBuildSafeSidecar({
+    upstreamUrl: `http://127.0.0.1:${upstreamPort}`,
+    dataDir: tmpDir,
+    skipPacingSleep: true,
+  })
+  await sidecar.refresh()
+  await new Promise<void>((resolve) => sidecar.server.listen(0, '127.0.0.1', () => resolve()))
+  const proxyPort = (sidecar.server.address() as { port: number }).port
+  const base = `http://127.0.0.1:${proxyPort}`
+
+  try {
+    // 1. Playground request in Standby MUST pass upstream auth with user's standard key (not unregistered bsm_internal_pg_)
+    const pgRes = await fetch(`${base}/v1/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer std_upstream_key',
+      },
+      body: JSON.stringify({ model: 'gemini-2.5-pro', messages: [{ role: 'user', content: 'hi' }] }),
+    })
+    assert.equal(pgRes.status, 200, 'Playground request in Standby must not fail with 401')
+
+    // 2. Enable Build, opt-in acc_b, create key
+    await fetch(`${base}/api/build/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: true, auto_quarantine_malformed_threshold: 2 }),
+    })
+    await fetch(`${base}/api/build/accounts/acc_b`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ build_enabled: true, build_only: false }),
+    })
+    const keyRes = await fetch(`${base}/api/build/keys`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Reg Key', scope: 'hybrid', allow_coding_agent: false }),
+    })
+    const { key } = (await keyRes.json()) as { key: { key: string } }
+
+    // 3. Operator saving /api/config or clicking Start Service via browser (with proxy Origin) works cleanly,
+    //    while cross-origin POST /api/control/start is blocked with 403
+    const startOk = await fetch(`${base}/api/control/start`, {
+      method: 'POST',
+      headers: {
+        Host: `127.0.0.1:${proxyPort}`,
+        Origin: `http://127.0.0.1:${proxyPort}`,
+        Referer: `http://127.0.0.1:${proxyPort}/`,
+      },
+    })
+    assert.equal(startOk.status, 200, 'Same-origin POST /api/control/start must succeed through proxy')
+
+    const startEvil = await fetch(`${base}/api/control/start`, {
+      method: 'POST',
+      headers: {
+        Host: `127.0.0.1:${proxyPort}`,
+        Origin: 'https://evil.example.com',
+      },
+    })
+    assert.equal(startEvil.status, 403, 'Cross-origin POST /api/control/start must be blocked with 403')
+
+    await fetch(`${base}/api/config`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ proxy_api_key: 'std_upstream_key', api_key_accounts: '' }),
+    })
+    await new Promise((r) => setTimeout(r, 50))
+    assert.ok(
+      String(upstreamConfig.proxy_api_key).includes('bsm_internal_acc_'),
+      'Internal pinning keys must be restored after browser PUT /api/config',
+    )
+
+    // 4. Two consecutive malformed_function_call responses MUST trigger auto-quarantine (threshold=2)
+    returnMalformed = true
+    for (let i = 0; i < 2; i++) {
+      const r = await fetch(`${base}/v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key.key}` },
+        body: JSON.stringify({ model: 'gemini-2.5-pro-build', messages: [{ role: 'user', content: `m${i}` }] }),
+      })
+      assert.equal(r.status, 200)
+    }
+    const stateRes = await fetch(`${base}/api/build/state`)
+    const state = (await stateRes.json()) as { accounts: Array<{ account_id: string; quarantined: boolean }> }
+    assert.equal(state.accounts.find((a) => a.account_id === 'acc_b')?.quarantined, true)
+  } finally {
+    await sidecar.close()
+    await new Promise<void>((resolve) => upstreamServer.close(() => resolve()))
     fs.rmSync(tmpDir, { recursive: true, force: true })
   }
 })

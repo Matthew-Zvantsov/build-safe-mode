@@ -20,15 +20,15 @@ services:
     depends_on:
       - aistudio2api
     ports:
-      - "2048:2049"
+      - "2048:2080"
     environment:
       PLUGIN_HOST: 0.0.0.0
-      PLUGIN_PORT: 2049
+      PLUGIN_PORT: 2080
       UPSTREAM_URL: http://aistudio2api:2048
-      PLUGIN_DATA_DIR: /plugin-data
-      UPSTREAM_RUNTIME_DIR: /upstream-data/runtime
+      PLUGIN_DATA_DIR: /data
+      UPSTREAM_RUNTIME_DIR: /upstream-data
       UPSTREAM_ADMIN_USERNAME: ${UPSTREAM_ADMIN_USERNAME:-}
       UPSTREAM_ADMIN_PASSWORD: ${UPSTREAM_ADMIN_PASSWORD:-}
     volumes:
-      - ./plugin-data:/plugin-data
+      - ./plugin-data:/data
       - ./aistudio-data:/upstream-data

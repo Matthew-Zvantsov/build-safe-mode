@@ -1014,8 +1014,11 @@ export class BuildGuardStore {
       const tmpPath = `${this.filePath}.tmp`
       fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), { encoding: 'utf8', mode: 0o600 })
       fs.renameSync(tmpPath, this.filePath)
-    } catch {
-      // non-fatal if read-only fs in ephemeral environment
+    } catch (err) {
+      console.error(
+        `[Build Safe Mode Plugin] Failed to persist state to ${this.filePath}:`,
+        err instanceof Error ? err.message : String(err),
+      )
     }
   }
 
@@ -1191,32 +1194,88 @@ export class BuildGuardStore {
     return st
   }
 
-  recordBuildRequest(accountId: string, profile: BuildProfile, keyId?: string, nowMs = Date.now()): void {
+  recordBuildRequest(
+    accountId: string,
+    profile: BuildProfile,
+    keyId?: string,
+    nowMs = Date.now(),
+    waitMs = 0,
+  ): () => void {
     const st = this.accounts.get(accountId)
+    const dispatchMs = nowMs + Math.max(0, waitMs)
+    const prevLast = st?.last_build_request_at
+    const prevNext = st?.next_ready_at
+    const prevTraj = st?.trajectories_count ?? 0
+
     if (st) {
       const reqs = pruneWindow(st.request_timestamps_ms ?? [], 24 * 60 * 60 * 1000, nowMs)
-      reqs.push(nowMs)
+      reqs.push(dispatchMs)
       st.request_timestamps_ms = reqs
       st.requests_last_hour = pruneWindow(reqs, 60 * 60 * 1000, nowMs).length
       st.requests_today = reqs.length
       if (profile === 'coding_agent') {
         const steps = pruneWindow(st.agent_step_timestamps_ms ?? [], 5 * 60 * 1000, nowMs)
-        steps.push(nowMs)
+        steps.push(dispatchMs)
         st.agent_step_timestamps_ms = steps
         st.steps_last_5m = steps.length
       }
       const jitterSec =
         this.config.jitter_sec > 0 ? crypto.randomInt(0, this.config.jitter_sec + 1) : 0
-      st.last_build_request_at = new Date(nowMs).toISOString()
+      st.last_build_request_at = new Date(dispatchMs).toISOString()
       st.next_ready_at = new Date(
-        nowMs + (this.config.min_delay_sec + jitterSec) * 1000,
+        dispatchMs + (this.config.min_delay_sec + jitterSec) * 1000,
       ).toISOString()
       st.trajectories_count += 1
-      st.consecutive_failures = 0
     }
     if (keyId) {
       this.recordKeyUsage(keyId, nowMs)
     }
+    this.saveToDisk()
+    this.emitChange()
+
+    let rolledBack = false
+    return () => {
+      if (rolledBack) return
+      rolledBack = true
+      if (st) {
+        const reqIdx = (st.request_timestamps_ms ?? []).lastIndexOf(dispatchMs)
+        if (reqIdx >= 0) st.request_timestamps_ms!.splice(reqIdx, 1)
+        st.requests_last_hour = pruneWindow(
+          st.request_timestamps_ms ?? [],
+          60 * 60 * 1000,
+          Date.now(),
+        ).length
+        st.requests_today = (st.request_timestamps_ms ?? []).length
+        if (profile === 'coding_agent') {
+          const stepIdx = (st.agent_step_timestamps_ms ?? []).lastIndexOf(dispatchMs)
+          if (stepIdx >= 0) st.agent_step_timestamps_ms!.splice(stepIdx, 1)
+          st.steps_last_5m = pruneWindow(
+            st.agent_step_timestamps_ms ?? [],
+            5 * 60 * 1000,
+            Date.now(),
+          ).length
+        }
+        if (prevLast !== undefined) st.last_build_request_at = prevLast
+        else delete st.last_build_request_at
+        if (prevNext !== undefined) st.next_ready_at = prevNext
+        else delete st.next_ready_at
+        st.trajectories_count = prevTraj
+      }
+      if (keyId) {
+        const target = this.keys.find((k) => k.id === keyId)
+        if (target && target.requests_today > 0) {
+          target.requests_today -= 1
+        }
+      }
+      this.saveToDisk()
+      this.emitChange()
+    }
+  }
+
+  recordUpstreamSuccess(accountId: string): void {
+    const st = this.accounts.get(accountId)
+    if (!st || st.consecutive_failures === 0) return
+    st.consecutive_failures = 0
     this.saveToDisk()
     this.emitChange()
   }

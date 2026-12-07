@@ -22,11 +22,20 @@ docker compose pull aistudio2api && docker compose up -d
 
 ## Quick Start (Next to Local `aistudio2api` Binary / `.exe`)
 1. Run official unmodified `aistudio2api` on port `2048`.
-2. Start the plugin pointing at it:
+2. Start the plugin pointing at it (default: `http://127.0.0.1:2080`; avoids port `2049` blocked by browsers as NFS `ERR_UNSAFE_PORT` and `2050` used by AIStudio2API's preview server):
+
+**Windows (PowerShell):**
+```powershell
+$env:UPSTREAM_URL = "http://127.0.0.1:2048"
+$env:PLUGIN_PORT = "2080"
+npm start
+# Open http://127.0.0.1:2080
+```
+
+**Linux / macOS:**
 ```bash
-cd plugins/build-safe-mode
-UPSTREAM_URL=http://127.0.0.1:2048 PLUGIN_PORT=2049 npm start
-# Open http://127.0.0.1:2049
+UPSTREAM_URL=http://127.0.0.1:2048 PLUGIN_PORT=2080 npm start
+# Open http://127.0.0.1:2080
 ```
 
 ## Running Plugin Tests

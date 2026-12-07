@@ -239,7 +239,21 @@ export function compileToolsToTypeScript(
   if (Buffer.byteLength(full, 'utf8') <= maxBytes) return full
   const compact = renderToolsTypeScript(functions, aliases, false)
   if (Buffer.byteLength(compact, 'utf8') <= maxBytes) return compact
-  return compact.slice(0, maxBytes)
+
+  // Trim by whole lines so we never cut mid-signature or drop the closing fence
+  const lines = compact.split('\n')
+  const footer = '\n// ... additional tools omitted due to schema budget\n```'
+  const budget = Math.max(0, maxBytes - Buffer.byteLength(footer, 'utf8'))
+  const kept: string[] = []
+  let used = 0
+  for (const line of lines) {
+    if (line === '```' && kept.length > 0) break
+    const add = Buffer.byteLength(kept.length > 0 ? `\n${line}` : line, 'utf8')
+    if (used + add > budget) break
+    kept.push(line)
+    used += add
+  }
+  return `${kept.join('\n')}${footer}`
 }
 
 export function buildTextProtocolInstruction(
@@ -800,6 +814,39 @@ export function stripClientToolsFromPayload(
 }
 
 /**
+ * Strips web search tools (Google Search grounding / web_search) when a key has `allow_web_search: false`.
+ */
+export function stripWebSearchFromPayload(
+  format: WireProtocolFormat | null,
+  body: Record<string, unknown>,
+): Record<string, unknown> {
+  const cloned = structuredClone(body)
+  if (Array.isArray(cloned.tools)) {
+    const kept = cloned.tools
+      .map((item) => {
+        if (!item || typeof item !== 'object') return item
+        const rec = { ...(item as Record<string, unknown>) }
+        if (format === 'gemini') {
+          delete rec.googleSearch
+          delete rec.google_search
+          delete rec.googleSearchRetrieval
+          return rec
+        }
+        const typeStr = typeof rec.type === 'string' ? rec.type.toLowerCase() : ''
+        const nameStr = typeof rec.name === 'string' ? rec.name.toLowerCase() : ''
+        if (typeStr.includes('web_search') || nameStr === 'web_search') {
+          return null
+        }
+        return rec
+      })
+      .filter((item) => item && typeof item === 'object' && Object.keys(item as object).length > 0)
+    if (kept.length > 0) cloned.tools = kept
+    else delete cloned.tools
+  }
+  return cloned
+}
+
+/**
  * Transforms a non-streaming JSON response from upstream into native tool calls
  * when Paradigm 1 (`text_protocol`) is active.
  */
@@ -898,14 +945,17 @@ export function transformNonStreamResponseForTextProtocol(
 }
 
 /**
- * Stateful SSE frame transformer for OpenAI Chat Completions and Gemini SSE streams
- * under Paradigm 1 (`text_protocol`).
+ * Stateful SSE frame transformer for OpenAI Chat Completions, Anthropic Messages,
+ * and Gemini SSE streams under Paradigm 1 (`text_protocol`).
  */
 export class TextProtocolSseTransformer {
   private readonly ctx: TextProtocolRewriteContext
   private readonly parser: TextProtocolStreamParser
   private toolIndex = 0
   private pendingLineBuf = ''
+  private anthropicNextBlockIndex = 0
+  private anthropicTextBlockIndex = -1
+  private anthropicTextBlockOpen = false
 
   constructor(ctx: TextProtocolRewriteContext) {
     this.ctx = ctx
@@ -917,7 +967,7 @@ export class TextProtocolSseTransformer {
   }
 
   pushChunk(chunkText: string): string {
-    this.pendingLineBuf += chunkText
+    this.pendingLineBuf += chunkText.replace(/\r\n/g, '\n')
     let out = ''
     while (true) {
       const sepIdx = this.pendingLineBuf.indexOf('\n\n')
@@ -936,8 +986,18 @@ export class TextProtocolSseTransformer {
       this.pendingLineBuf = ''
     }
     const trailing = this.parser.flush()
-    if (trailing.length > 0 && this.ctx.format === 'openai_chat') {
-      out += this.renderOpenAiEvents(trailing, { id: 'chatcmpl-bsm', object: 'chat.completion.chunk', choices: [{ index: 0, delta: {} }] })
+    if (trailing.length > 0) {
+      if (this.ctx.format === 'openai_chat') {
+        out += this.renderOpenAiEvents(trailing, {
+          id: 'chatcmpl-bsm',
+          object: 'chat.completion.chunk',
+          choices: [{ index: 0, delta: {} }],
+        })
+      } else if (this.ctx.format === 'gemini') {
+        out += this.renderGeminiEvents(trailing)
+      } else if (this.ctx.format === 'anthropic') {
+        out += this.renderAnthropicEvents(trailing)
+      }
     }
     return out
   }
@@ -950,12 +1010,16 @@ export class TextProtocolSseTransformer {
     if (payloadStr === '[DONE]') {
       const flushed = this.parser.flush()
       let prefix = ''
-      if (flushed.length > 0 && this.ctx.format === 'openai_chat') {
-        prefix = this.renderOpenAiEvents(flushed, {
-          id: 'chatcmpl-bsm',
-          object: 'chat.completion.chunk',
-          choices: [{ index: 0, delta: {} }],
-        })
+      if (flushed.length > 0) {
+        if (this.ctx.format === 'openai_chat') {
+          prefix = this.renderOpenAiEvents(flushed, {
+            id: 'chatcmpl-bsm',
+            object: 'chat.completion.chunk',
+            choices: [{ index: 0, delta: {} }],
+          })
+        } else if (this.ctx.format === 'gemini') {
+          prefix = this.renderGeminiEvents(flushed)
+        }
       }
       return `${prefix}data: [DONE]\n\n`
     }
@@ -979,6 +1043,59 @@ export class TextProtocolSseTransformer {
       if (first && first.finish_reason === 'stop' && this.parser.called) {
         first.finish_reason = 'tool_calls'
         return `data: ${JSON.stringify(parsed)}\n\n`
+      }
+      return `${frame}\n\n`
+    }
+
+    if (this.ctx.format === 'anthropic') {
+      const evType = typeof parsed.type === 'string' ? parsed.type : ''
+      if (evType === 'content_block_start') {
+        const idx = typeof parsed.index === 'number' ? parsed.index : this.anthropicNextBlockIndex
+        this.anthropicNextBlockIndex = Math.max(this.anthropicNextBlockIndex, idx + 1)
+        const block = parsed.content_block as Record<string, unknown> | undefined
+        if (block?.type === 'text') {
+          this.anthropicTextBlockIndex = idx
+          this.anthropicTextBlockOpen = true
+        }
+        return `${frame}\n\n`
+      }
+      if (evType === 'content_block_delta') {
+        const delta = parsed.delta as Record<string, unknown> | undefined
+        if (delta?.type === 'text_delta' && typeof delta.text === 'string') {
+          const events = this.parser.feed(delta.text)
+          if (events.length === 0) return ''
+          return this.renderAnthropicEvents(events)
+        }
+        return `${frame}\n\n`
+      }
+      if (evType === 'content_block_stop') {
+        const idx = typeof parsed.index === 'number' ? parsed.index : -1
+        if (idx === this.anthropicTextBlockIndex) {
+          const flushed = this.parser.flush()
+          let out = flushed.length > 0 ? this.renderAnthropicEvents(flushed) : ''
+          if (this.anthropicTextBlockOpen) {
+            this.anthropicTextBlockOpen = false
+            out += `${frame}\n\n`
+          }
+          return out
+        }
+        return `${frame}\n\n`
+      }
+      if (evType === 'message_delta') {
+        const flushed = this.parser.flush()
+        let prefix = flushed.length > 0 ? this.renderAnthropicEvents(flushed) : ''
+        if (this.anthropicTextBlockOpen && this.parser.called) {
+          this.anthropicTextBlockOpen = false
+          prefix =
+            `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: this.anthropicTextBlockIndex })}\n\n` +
+            prefix
+        }
+        const delta = parsed.delta as Record<string, unknown> | undefined
+        if (delta && this.parser.called) {
+          delta.stop_reason = 'tool_use'
+          return `${prefix}event: message_delta\ndata: ${JSON.stringify(parsed)}\n\n`
+        }
+        return `${prefix}${frame}\n\n`
       }
       return `${frame}\n\n`
     }
@@ -1007,6 +1124,64 @@ export class TextProtocolSseTransformer {
     }
 
     return `${frame}\n\n`
+  }
+
+  private renderGeminiEvents(events: TextProtocolEvent[]): string {
+    const parts: Record<string, unknown>[] = []
+    for (const ev of events) {
+      if (ev.kind === 'text' && ev.text) parts.push({ text: ev.text })
+      if (ev.kind === 'tool_call' && ev.call) {
+        parts.push({ functionCall: { name: ev.call.name, args: ev.call.arguments } })
+      }
+    }
+    if (parts.length === 0) return ''
+    return `data: ${JSON.stringify({ candidates: [{ content: { role: 'model', parts } }] })}\n\n`
+  }
+
+  private renderAnthropicEvents(events: TextProtocolEvent[]): string {
+    let out = ''
+    for (const ev of events) {
+      if (ev.kind === 'text' && ev.text) {
+        if (!this.anthropicTextBlockOpen) {
+          this.anthropicTextBlockIndex = this.anthropicNextBlockIndex++
+          this.anthropicTextBlockOpen = true
+          out += `event: content_block_start\ndata: ${JSON.stringify({
+            type: 'content_block_start',
+            index: this.anthropicTextBlockIndex,
+            content_block: { type: 'text', text: '' },
+          })}\n\n`
+        }
+        out += `event: content_block_delta\ndata: ${JSON.stringify({
+          type: 'content_block_delta',
+          index: this.anthropicTextBlockIndex,
+          delta: { type: 'text_delta', text: ev.text },
+        })}\n\n`
+      } else if (ev.kind === 'tool_call' && ev.call) {
+        if (this.anthropicTextBlockOpen) {
+          this.anthropicTextBlockOpen = false
+          out += `event: content_block_stop\ndata: ${JSON.stringify({
+            type: 'content_block_stop',
+            index: this.anthropicTextBlockIndex,
+          })}\n\n`
+        }
+        const blockIdx = this.anthropicNextBlockIndex++
+        out += `event: content_block_start\ndata: ${JSON.stringify({
+          type: 'content_block_start',
+          index: blockIdx,
+          content_block: { type: 'tool_use', id: ev.call.id, name: ev.call.name, input: {} },
+        })}\n\n`
+        out += `event: content_block_delta\ndata: ${JSON.stringify({
+          type: 'content_block_delta',
+          index: blockIdx,
+          delta: { type: 'input_json_delta', partial_json: JSON.stringify(ev.call.arguments) },
+        })}\n\n`
+        out += `event: content_block_stop\ndata: ${JSON.stringify({
+          type: 'content_block_stop',
+          index: blockIdx,
+        })}\n\n`
+      }
+    }
+    return out
   }
 
   private renderOpenAiEvents(

@@ -20,6 +20,7 @@ import {
   detectWireProtocol,
   rewriteRequestForTextProtocol,
   stripClientToolsFromPayload,
+  stripWebSearchFromPayload,
   TextProtocolSseTransformer,
   transformNonStreamResponseForTextProtocol,
   type TextProtocolRewriteContext,
@@ -50,6 +51,8 @@ export interface SidecarPluginOptions {
   adminUsername?: string
   adminPassword?: string
   fallbackStandardKeys?: string
+  /** Trust X-Forwarded-Host header for same-origin CSRF checks (only behind a reverse proxy) */
+  trustProxy?: boolean
   /** Optional hook to disable real sleep in pacing during fast automated tests */
   skipPacingSleep?: boolean
 }
@@ -72,7 +75,7 @@ function sendJSON(res: ServerResponse, status: number, data: unknown): void {
   res.end(payload)
 }
 
-function checkSameOrigin(req: IncomingMessage): boolean {
+function checkSameOrigin(req: IncomingMessage, trustProxy = false): boolean {
   const secFetch = req.headers['sec-fetch-site']
   if (secFetch === 'cross-site') return false
   const originHeader = req.headers.origin
@@ -80,10 +83,10 @@ function checkSameOrigin(req: IncomingMessage): boolean {
   try {
     const parsed = new URL(originHeader)
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
-    const expectedHost = String(req.headers['x-forwarded-host'] ?? req.headers.host ?? '')
-      .split(',')[0]!
-      .trim()
-      .toLowerCase()
+    const rawHost = trustProxy
+      ? String(req.headers['x-forwarded-host'] ?? req.headers.host ?? '')
+      : String(req.headers.host ?? '')
+    const expectedHost = rawHost.split(',')[0]!.trim().toLowerCase()
     return parsed.host.toLowerCase() === expectedHost
   } catch {
     return false
@@ -251,7 +254,11 @@ function filterResponseHeaders(
 
 function buildForwardHeaders(
   req: IncomingMessage,
-  opts?: { overrideApiKey?: string; forceIdentityEncoding?: boolean },
+  opts?: {
+    overrideApiKey?: string
+    forceIdentityEncoding?: boolean
+    rewriteOriginTo?: string
+  },
 ): Record<string, string> {
   const out: Record<string, string> = {}
   for (const [key, value] of Object.entries(req.headers)) {
@@ -269,6 +276,18 @@ function buildForwardHeaders(
       continue
     }
     out[key] = Array.isArray(value) ? value.join(', ') : value
+  }
+  if (opts?.rewriteOriginTo) {
+    try {
+      const targetOrigin = new URL(opts.rewriteOriginTo).origin
+      if (out.origin) out.origin = targetOrigin
+      if (out.referer) {
+        const refUrl = new URL(out.referer)
+        out.referer = `${targetOrigin}${refUrl.pathname}${refUrl.search}`
+      }
+    } catch {
+      // ignore invalid URL
+    }
   }
   if (opts?.forceIdentityEncoding) {
     out['accept-encoding'] = 'identity'
@@ -335,11 +354,11 @@ export function createBuildSafeSidecar(options: SidecarPluginOptions): SidecarPl
     }
   }
 
-  const syncUpstream = async (): Promise<void> => {
+  const syncUpstream = async (force = false): Promise<void> => {
     await coordinator.refreshFromUpstream()
     const cfg = store.getConfig()
     const states = store.getAccountStates(coordinator.getAccounts())
-    await coordinator.syncRoutingPolicies(cfg.enabled, states)
+    await coordinator.syncRoutingPolicies(cfg.enabled, states, force)
   }
 
   store.subscribe(() => {
@@ -412,7 +431,7 @@ export function createBuildSafeSidecar(options: SidecarPluginOptions): SidecarPl
       return true
     }
 
-    if (method !== 'GET' && !checkSameOrigin(req)) {
+    if (method !== 'GET' && !checkSameOrigin(req, Boolean(options.trustProxy))) {
       sendJSON(res, 403, {
         error: {
           code: 'control_plane_origin_forbidden',
@@ -577,7 +596,7 @@ export function createBuildSafeSidecar(options: SidecarPluginOptions): SidecarPl
       const snippet = generateBuildClientSnippet({
         client: body.client ?? 'opencode',
         addressing: body.addressing ?? 'unified_suffix',
-        origin: body.origin || `http://${req.headers.host ?? '127.0.0.1:2049'}`,
+        origin: body.origin || `http://${req.headers.host ?? '127.0.0.1:2080'}`,
         apiKey: key?.key ?? '',
         baseModel: body.base_model ?? 'gemini-2.5-pro',
         scope: key?.scope ?? 'hybrid',
@@ -794,8 +813,27 @@ export function createBuildSafeSidecar(options: SidecarPluginOptions): SidecarPl
     const isBuildRoute = route.profile === 'safe_chat' || route.profile === 'coding_agent'
 
     await syncUpstream()
+
+    if (!isBuildRoute && coordinator.isAllAccountsBuildOnly) {
+      store.appendEvent(
+        'warn',
+        'quota',
+        `Rejected Playground request to ${rawPathname}: all upstream accounts are marked Build-only.`,
+        { key_name: auth.keyRecord?.name, profile: route.profile },
+      )
+      sendJSON(res, 503, {
+        error: {
+          code: 'all_accounts_build_only',
+          message:
+            'All upstream accounts are marked Build-only. Uncheck "Build Only" on at least one account to allow Playground traffic.',
+        },
+      })
+      return
+    }
+
     const accountStates = store.getAccountStates(coordinator.getAccounts())
     const hasTools = jsonBody ? hasClientToolsInBody(jsonBody) : false
+    const nowMs = Date.now()
 
     const decision = evaluateBuildGuard({
       route,
@@ -804,7 +842,7 @@ export function createBuildSafeSidecar(options: SidecarPluginOptions): SidecarPl
       accounts: accountStates,
       hasClientTools: hasTools,
       contextBytes: rawBodyBuf.length,
-      nowMs: Date.now(),
+      nowMs,
     })
 
     if (!decision.allowed) {
@@ -825,6 +863,26 @@ export function createBuildSafeSidecar(options: SidecarPluginOptions): SidecarPl
       return
     }
 
+    // Reserve account slot synchronously BEFORE pacing sleep to prevent parallel burst race conditions
+    let rollbackSlot: (() => void) | null = null
+    if (isBuildRoute && decision.accountId) {
+      const effectiveWait = options.skipPacingSleep ? 0 : (decision.waitMs ?? 0)
+      rollbackSlot = store.recordBuildRequest(
+        decision.accountId,
+        route.profile,
+        auth.keyRecord?.id,
+        nowMs,
+        effectiveWait,
+      )
+      if (decision.shouldRotateApplet) {
+        const acc = coordinator.getAccounts().find((a) => a.id === decision.accountId)
+        if (acc) {
+          const runtimeCleared = coordinator.tryClearUpstreamAppletCache(acc.id)
+          store.rotateApplet(acc, { runtimeCleared })
+        }
+      }
+    }
+
     // Wait for human-like pacing delay if needed
     if (isBuildRoute && decision.waitMs && decision.waitMs > 0 && !options.skipPacingSleep) {
       store.appendEvent(
@@ -839,10 +897,13 @@ export function createBuildSafeSidecar(options: SidecarPluginOptions): SidecarPl
         },
       )
       const ok = await sleepAbortable(decision.waitMs, req)
-      if (!ok) return
+      if (!ok) {
+        rollbackSlot?.()
+        return
+      }
     }
 
-    // Prepare upstream path, model rewrite, tool stripping, or Paradigm 1 text_protocol translation
+    // Prepare upstream path, model rewrite, tool stripping, web search filter, or text_protocol translation
     let upstreamPath = route.strippedPathname
     let outboundBodyBuf = rawBodyBuf
     let textProtoCtx: TextProtocolRewriteContext | null = null
@@ -865,6 +926,9 @@ export function createBuildSafeSidecar(options: SidecarPluginOptions): SidecarPl
         let nextBody = structuredClone(jsonBody)
         if (typeof nextBody.model === 'string') {
           nextBody.model = upstreamModel
+        }
+        if (auth.keyRecord?.allow_web_search === false) {
+          nextBody = stripWebSearchFromPayload(wireFormat, nextBody)
         }
         if (decision.stripClientTools) {
           nextBody = stripClientToolsFromPayload(wireFormat, nextBody)
@@ -908,15 +972,19 @@ export function createBuildSafeSidecar(options: SidecarPluginOptions): SidecarPl
         }
         outboundBodyBuf = Buffer.from(JSON.stringify(nextBody), 'utf8')
       }
+    } else if (jsonBody && auth.keyRecord?.allow_web_search === false) {
+      outboundBodyBuf = Buffer.from(
+        JSON.stringify(stripWebSearchFromPayload(wireFormat, jsonBody)),
+        'utf8',
+      )
     }
 
     // Choose pinned internal upstream key so unmodified upstream routes strictly to our selected account
     let overrideApiKey: string | undefined
     if (isBuildRoute && decision.accountId) {
       overrideApiKey = coordinator.getInternalKeyForAccount(decision.accountId)
-      store.recordBuildRequest(decision.accountId, route.profile, auth.keyRecord?.id)
     } else if (!isBuildRoute) {
-      // Playground request: if any account is marked build_only, route via playground slot key
+      // Playground request: only route via playground slot key when build_only isolation is active
       overrideApiKey = coordinator.getInternalPlaygroundKey()
       if (auth.keyRecord?.id) {
         store.recordKeyUsage(auth.keyRecord.id)
@@ -938,11 +1006,19 @@ export function createBuildSafeSidecar(options: SidecarPluginOptions): SidecarPl
       forceIdentityEncoding: Boolean(textProtoCtx || isBuildRoute),
     })
 
+    const upstreamAbort = new AbortController()
+    const onClientAbort = () => {
+      if (!res.writableEnded) upstreamAbort.abort()
+    }
+    res.once('close', onClientAbort)
+
     const upstreamRes = await fetch(upstreamUrl, {
       method,
       headers: forwardHeaders,
       body: method === 'GET' || method === 'HEAD' ? undefined : outboundBodyBuf,
+      signal: upstreamAbort.signal,
     }).catch((err) => {
+      if (upstreamAbort.signal.aborted) return null
       sendJSON(res, 502, {
         error: {
           code: 'upstream_unreachable',
@@ -951,47 +1027,63 @@ export function createBuildSafeSidecar(options: SidecarPluginOptions): SidecarPl
       })
       return null
     })
-    if (!upstreamRes) return
+    if (!upstreamRes) {
+      res.off('close', onClientAbort)
+      return
+    }
 
     const contentType = upstreamRes.headers.get('content-type') ?? ''
     const isSse = contentType.includes('text/event-stream')
 
     // Non-streaming JSON or error response
     if (!isSse) {
-      const respText = await upstreamRes.text()
-      if (isBuildRoute && decision.accountId) {
-        const failKind = detectFailureKind(upstreamRes.status, respText)
-        if (failKind) {
-          store.recordUpstreamFailure(decision.accountId, failKind)
-        }
-      }
-      if (textProtoCtx && upstreamRes.ok && contentType.includes('json')) {
-        try {
-          const parsed = JSON.parse(respText) as Record<string, unknown>
-          const transformed = transformNonStreamResponseForTextProtocol(textProtoCtx, parsed)
-          if (transformed.malformed && decision.accountId) {
-            store.recordUpstreamFailure(decision.accountId, 'malformed_function_call')
+      try {
+        const respText = await upstreamRes.text()
+        let hadFailure = false
+        if (isBuildRoute && decision.accountId) {
+          const failKind = detectFailureKind(upstreamRes.status, respText)
+          if (failKind) {
+            hadFailure = true
+            store.recordUpstreamFailure(decision.accountId, failKind)
           }
-          const outStr = JSON.stringify(transformed.body)
-          const headers = filterResponseHeaders(upstreamRes.headers, true)
-          headers['content-type'] = 'application/json; charset=utf-8'
-          res.writeHead(upstreamRes.status, headers)
-          res.end(outStr)
-          return
-        } catch {
-          // fall through to verbatim response
         }
+        if (textProtoCtx && upstreamRes.ok && contentType.includes('json')) {
+          try {
+            const parsed = JSON.parse(respText) as Record<string, unknown>
+            const transformed = transformNonStreamResponseForTextProtocol(textProtoCtx, parsed)
+            if (transformed.malformed && decision.accountId) {
+              hadFailure = true
+              store.recordUpstreamFailure(decision.accountId, 'malformed_function_call')
+            } else if (!hadFailure && isBuildRoute && decision.accountId) {
+              store.recordUpstreamSuccess(decision.accountId)
+            }
+            const outStr = JSON.stringify(transformed.body)
+            const headers = filterResponseHeaders(upstreamRes.headers, true)
+            headers['content-type'] = 'application/json; charset=utf-8'
+            res.writeHead(upstreamRes.status, headers)
+            res.end(outStr)
+            return
+          } catch {
+            // fall through to verbatim response
+          }
+        }
+        if (!hadFailure && upstreamRes.ok && isBuildRoute && decision.accountId) {
+          store.recordUpstreamSuccess(decision.accountId)
+        }
+        const headers = filterResponseHeaders(upstreamRes.headers, true)
+        res.writeHead(upstreamRes.status, headers)
+        res.end(respText)
+        return
+      } finally {
+        res.off('close', onClientAbort)
       }
-      const headers = filterResponseHeaders(upstreamRes.headers, true)
-      res.writeHead(upstreamRes.status, headers)
-      res.end(respText)
-      return
     }
 
     // Streaming SSE response
     const headers = filterResponseHeaders(upstreamRes.headers, true)
     res.writeHead(upstreamRes.status, headers)
     if (!upstreamRes.body) {
+      res.off('close', onClientAbort)
       res.end()
       return
     }
@@ -1013,20 +1105,28 @@ export function createBuildSafeSidecar(options: SidecarPluginOptions): SidecarPl
           res.write(chunk)
         }
       }
+      let hadFailure = false
       if (transformer) {
         const tail = transformer.finish()
         if (tail) res.write(tail)
         if (transformer.malformed && decision.accountId) {
+          hadFailure = true
           store.recordUpstreamFailure(decision.accountId, 'malformed_function_call')
         }
       }
       if (isBuildRoute && decision.accountId) {
         const failKind = detectFailureKind(upstreamRes.status, errorSample)
         if (failKind) {
+          hadFailure = true
           store.recordUpstreamFailure(decision.accountId, failKind)
+        } else if (!hadFailure && upstreamRes.ok) {
+          store.recordUpstreamSuccess(decision.accountId)
         }
       }
+    } catch {
+      // client aborted or upstream stream interrupted
     } finally {
+      res.off('close', onClientAbort)
       res.end()
     }
   }
@@ -1037,6 +1137,15 @@ export function createBuildSafeSidecar(options: SidecarPluginOptions): SidecarPl
     url: URL,
   ): Promise<void> {
     const method = req.method ?? 'GET'
+    if (method !== 'GET' && method !== 'HEAD' && !checkSameOrigin(req, Boolean(options.trustProxy))) {
+      sendJSON(res, 403, {
+        error: {
+          code: 'control_plane_origin_forbidden',
+          message: 'Control plane requires a same-origin browser request.',
+        },
+      })
+      return
+    }
     const isHtmlCandidate =
       method === 'GET' &&
       !url.pathname.startsWith('/api/') &&
@@ -1051,6 +1160,7 @@ export function createBuildSafeSidecar(options: SidecarPluginOptions): SidecarPl
       method,
       headers: buildForwardHeaders(req, {
         forceIdentityEncoding: isHtmlCandidate || isConfigRoute,
+        rewriteOriginTo: coordinator.baseUrl,
       }),
       body: method === 'GET' || method === 'HEAD' ? undefined : bodyBuf,
       redirect: 'manual',
@@ -1073,8 +1183,8 @@ export function createBuildSafeSidecar(options: SidecarPluginOptions): SidecarPl
       try {
         const parsed = JSON.parse(rawText) as Record<string, unknown>
         if (method === 'PUT') {
-          // Re-apply internal routing bindings after operator saves settings
-          void syncUpstream()
+          // Force re-applying internal routing bindings after operator saves settings
+          void syncUpstream(true)
         }
         const sanitized = sanitizeUpstreamConfigForBrowser(parsed)
         const headers = filterResponseHeaders(upstreamRes.headers, true)

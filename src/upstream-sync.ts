@@ -49,6 +49,8 @@ export class UpstreamCoordinator {
   private cachedPublicModelsList = true
   private readonly accountSlotKeys = new Map<string, string>()
   private playgroundSlotKey = ''
+  private playgroundSlotActive = false
+  private allAccountsBuildOnly = false
   private lastSyncSignature = ''
 
   constructor(opts: UpstreamSyncOptions) {
@@ -96,7 +98,15 @@ export class UpstreamCoordinator {
   }
 
   getInternalPlaygroundKey(): string | undefined {
-    return this.playgroundSlotKey || undefined
+    return this.playgroundSlotActive && this.playgroundSlotKey ? this.playgroundSlotKey : undefined
+  }
+
+  get isAllAccountsBuildOnly(): boolean {
+    return this.allAccountsBuildOnly
+  }
+
+  invalidateSyncSignature(): void {
+    this.lastSyncSignature = ''
   }
 
   private async ensureAdminSession(): Promise<void> {
@@ -196,11 +206,16 @@ export class UpstreamCoordinator {
   async syncRoutingPolicies(
     buildEnabled: boolean,
     accountStates: BuildAccountState[],
+    force = false,
   ): Promise<void> {
     if (!this.connected) return
 
     const optIn = accountStates.filter((a) => a.build_enabled && !a.quarantined && a.account_enabled)
     const playgroundAllowed = accountStates.filter((a) => !(a.build_enabled && a.build_only))
+    const needPlaygroundSlot =
+      buildEnabled && playgroundAllowed.length > 0 && playgroundAllowed.length < accountStates.length
+    this.allAccountsBuildOnly =
+      buildEnabled && accountStates.length > 0 && playgroundAllowed.length === 0
 
     // Ensure stable ephemeral slot keys per opted-in account
     for (const acc of optIn) {
@@ -211,7 +226,7 @@ export class UpstreamCoordinator {
         )
       }
     }
-    if (!this.playgroundSlotKey) {
+    if (needPlaygroundSlot && !this.playgroundSlotKey) {
       this.playgroundSlotKey = `${INTERNAL_KEY_PREFIX}pg_${crypto.randomBytes(12).toString('hex')}`
     }
 
@@ -220,7 +235,7 @@ export class UpstreamCoordinator {
       optInIds: optIn.map((a) => a.account_id).sort(),
       pgIds: playgroundAllowed.map((a) => a.account_id).sort(),
     })
-    if (signature === this.lastSyncSignature) return
+    if (!force && signature === this.lastSyncSignature) return
 
     try {
       const cfgRes = await this.adminFetch('/api/config')
@@ -233,13 +248,29 @@ export class UpstreamCoordinator {
         .filter((k) => k && !k.startsWith(INTERNAL_KEY_PREFIX))
       this.cachedUserStandardKeys = existingKeys.join(',')
 
-      const existingBindings =
-        typeof current.api_key_accounts === 'string'
-          ? current.api_key_accounts
-              .split(/[\r\n,]+/)
-              .map((entry) => entry.trim())
-              .filter((entry) => entry && !entry.startsWith(INTERNAL_KEY_PREFIX))
-          : []
+      let existingBindings: string[] = []
+      if (typeof current.api_key_accounts === 'string') {
+        existingBindings = current.api_key_accounts
+          .split(/[\r\n,]+/)
+          .map((entry) => entry.trim())
+          .filter((entry) => entry && !entry.startsWith(INTERNAL_KEY_PREFIX))
+      } else if (
+        current.api_key_accounts &&
+        typeof current.api_key_accounts === 'object' &&
+        !Array.isArray(current.api_key_accounts)
+      ) {
+        for (const [k, v] of Object.entries(current.api_key_accounts as Record<string, unknown>)) {
+          if (k.startsWith(INTERNAL_KEY_PREFIX)) continue
+          const vals = Array.isArray(v)
+            ? v.map((item) => String(item).trim()).filter(Boolean)
+            : typeof v === 'string'
+              ? [v.trim()].filter(Boolean)
+              : []
+          if (vals.length > 0) {
+            existingBindings.push(`${k}:${vals.join('|')}`)
+          }
+        }
+      }
 
       const internalKeys: string[] = []
       const internalBindings: string[] = []
@@ -250,7 +281,7 @@ export class UpstreamCoordinator {
           internalKeys.push(slotKey)
           internalBindings.push(`${slotKey}:${acc.account_id}`)
         }
-        if (playgroundAllowed.length > 0 && playgroundAllowed.length < accountStates.length) {
+        if (needPlaygroundSlot) {
           internalKeys.push(this.playgroundSlotKey)
           internalBindings.push(
             `${this.playgroundSlotKey}:${playgroundAllowed.map((a) => a.account_id).join('|')}`,
@@ -272,32 +303,44 @@ export class UpstreamCoordinator {
       })
       if (putRes.ok) {
         this.pinningActive = buildEnabled && internalBindings.length > 0
+        this.playgroundSlotActive = needPlaygroundSlot
         this.lastSyncSignature = signature
       }
     } catch {
       this.pinningActive = false
+      this.playgroundSlotActive = false
     }
   }
 
   /**
    * Optional Volume-Assisted Applet Reset: if `UPSTREAM_RUNTIME_DIR` is mounted, safely
-   * clears the cached `assistant.id` for the specified account in upstream runtime-state.json
-   * while validating path confinement.
+   * clears the cached `assistant` / `assistant_id` for the specified account in upstream
+   * runtime-state.json (supports both `auth/<accountId>/runtime-state.json` and flat `runtime-state.json`).
    */
   tryClearUpstreamAppletCache(accountId: string): boolean {
     if (!this.runtimeDir || !fs.existsSync(this.runtimeDir)) return false
     const baseDir = path.resolve(this.runtimeDir)
-    const stateFile = path.resolve(baseDir, 'runtime-state.json')
-    if (!stateFile.startsWith(baseDir + path.sep) || !fs.existsSync(stateFile)) {
-      return false
-    }
-    try {
-      const raw = fs.readFileSync(stateFile, 'utf8')
-      const parsed = JSON.parse(raw) as Record<string, unknown>
-      let changed = false
-      const accounts = parsed.accounts as Record<string, Record<string, unknown>> | undefined
-      if (accounts && accounts[accountId] && typeof accounts[accountId] === 'object') {
-        const entry = accounts[accountId]!
+    const safeId = accountId.replace(/[\\/]/g, '')
+    const candidates = [
+      path.resolve(baseDir, 'auth', safeId, 'runtime-state.json'),
+      path.resolve(baseDir, safeId, 'runtime-state.json'),
+      path.resolve(baseDir, 'runtime-state.json'),
+    ]
+
+    for (const stateFile of candidates) {
+      if (!stateFile.startsWith(baseDir + path.sep) || !fs.existsSync(stateFile)) {
+        continue
+      }
+      try {
+        const raw = fs.readFileSync(stateFile, 'utf8')
+        const parsed = JSON.parse(raw) as Record<string, unknown>
+        let changed = false
+
+        const accounts = parsed.accounts as Record<string, Record<string, unknown>> | undefined
+        const entry =
+          accounts && accounts[accountId] && typeof accounts[accountId] === 'object'
+            ? accounts[accountId]!
+            : parsed
         if ('assistant' in entry) {
           delete entry.assistant
           changed = true
@@ -306,16 +349,17 @@ export class UpstreamCoordinator {
           delete entry.assistant_id
           changed = true
         }
+        if (changed) {
+          const tmp = `${stateFile}.bsm.tmp`
+          fs.writeFileSync(tmp, JSON.stringify(parsed, null, 2), { encoding: 'utf8', mode: 0o600 })
+          fs.renameSync(tmp, stateFile)
+          return true
+        }
+      } catch {
+        // try next candidate
       }
-      if (changed) {
-        const tmp = `${stateFile}.bsm.tmp`
-        fs.writeFileSync(tmp, JSON.stringify(parsed, null, 2), { encoding: 'utf8', mode: 0o600 })
-        fs.renameSync(tmp, stateFile)
-      }
-      return changed
-    } catch {
-      return false
     }
+    return false
   }
 }
 

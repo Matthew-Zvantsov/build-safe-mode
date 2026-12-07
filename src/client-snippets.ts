@@ -28,7 +28,7 @@ export interface BuildClientSnippet {
 }
 
 export function generateBuildClientSnippet(input: BuildClientSnippetInput): BuildClientSnippet {
-  const origin = input.origin.replace(/\/+$/, '') || 'http://127.0.0.1:2049'
+  const origin = input.origin.replace(/\/+$/, '') || 'http://127.0.0.1:2080'
   const apiKey = input.apiKey.trim() || 'bld_your_managed_key_here'
   const baseModel = input.baseModel.replace(/-build-agent$|-build$/, '') || 'gemini-2.5-pro'
   const safeModel = `${baseModel}-build`
